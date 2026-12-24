@@ -90,8 +90,6 @@ class MomentSystem:
 
     @property
     def time(self):
-        if isinstance(self.model, CascadeModel):
-            return self.model.upstream.time
         return self.model.time
 
     @cached_property

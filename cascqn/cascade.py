@@ -1,5 +1,6 @@
-"""A single directed, instantaneous connection between two named SLH ports."""
+"""Directed chains of finite SLH nodes with instantaneous links."""
 
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -43,23 +44,44 @@ def _embed(component: q.SLH, slots: list[int], size: int) -> q.SLH:
     return q.SLH(s, l, component.H)
 
 
-def _link(phase, efficiency):
-    if efficiency is None:
-        return q.PhaseCC(phase=phase).toSLH()
-    # Beam splitter followed by a phase shifter on the transmitted arm.
-    a, b = sp.sqrt(efficiency), sp.sqrt(1 - efficiency)
-    z = sp.exp(sp.I * phase)
-    return q.SLH([[z * a, -z * b], [b, a]], [[0], [0]], 0)
+@dataclass(frozen=True)
+class Link:
+    """Phase shift and optional power transmission of one segment of a chain."""
+
+    phase: sp.Expr = sp.S.Zero
+    efficiency: sp.Expr | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "phase", _real(self.phase, "Phase"))
+        if self.efficiency is not None:
+            eta = _scalar(self.efficiency)
+            _check_efficiency(eta)
+            object.__setattr__(self, "efficiency", eta)
+
+    @property
+    def transmission(self):
+        """Complex amplitude from the incident to the transmitted port."""
+        z = sp.exp(sp.I * self.phase)
+        return z if self.efficiency is None else z * sp.sqrt(self.efficiency)
+
+    @property
+    def slh(self):
+        if self.efficiency is None:
+            return q.PhaseCC(phase=self.phase).toSLH()
+        # Beam splitter followed by a phase shifter on the transmitted arm.
+        a, b = sp.sqrt(self.efficiency), sp.sqrt(1 - self.efficiency)
+        z = sp.exp(sp.I * self.phase)
+        return q.SLH([[self.transmission, -z * b], [b, a]], [[0], [0]], 0)
 
 
-def _simplify(expr, efficiency):
+def _simplify(expr, links):
     # Nonnegative eta alone does not tell SymPy that 1-eta is nonnegative.
-    # Use this extra assumption only inside the physical link's domain.
     rules = {}
-    if efficiency is not None:
-        r = sp.sqrt(1 - efficiency)
-        if r.is_real is not True:
-            rules[sp.conjugate(r)] = r
+    for link in links:
+        if link.efficiency is not None:
+            r = sp.sqrt(1 - link.efficiency)
+            if r.is_real is not True:
+                rules[sp.conjugate(r)] = r
 
     def scalar(x):
         # QNET supplies either a SymPy expression or a ScalarValue wrapper.
@@ -74,16 +96,12 @@ def _simplify(expr, efficiency):
 
 @dataclass(frozen=True)
 class CascadeModel:
-    """A two-node network and its external channel map.
+    """Compiled linear cascade, ordered from the first to the last emitter."""
 
-    The first input is incident on the upstream node. The first output
-    leaves the downstream node. The optional loss arm occupies slot 1.
-    """
-
-    upstream: NodeModel
-    downstream: NodeModel
-    phase: sp.Expr
-    efficiency: sp.Expr | None
+    nodes: tuple[NodeModel, ...]
+    line_ports: tuple[str, ...]
+    links: tuple[Link, ...]
+    link_loss_ports: tuple[str | None, ...]
     input_amplitude: sp.Expr
     input_ports: tuple[str, ...]
     output_ports: tuple[str, ...]
@@ -92,22 +110,57 @@ class CascadeModel:
     H_cascade: q.Operator
     H_input: q.Operator
 
+    @property
+    def upstream(self):
+        return self.nodes[0]
+
+    @property
+    def downstream(self):
+        return self.nodes[-1]
+
+    @property
+    def time(self):
+        return self.upstream.time
+
+    @property
+    def phase(self):
+        """Single-link shorthand retained for two-node cascades."""
+        if len(self.links) != 1:
+            raise AttributeError("Use model.links[i].phase for individual segments")
+        return self.links[0].phase
+
+    @property
+    def efficiency(self):
+        """Single-link shorthand retained for two-node cascades."""
+        if len(self.links) != 1:
+            raise AttributeError("Use model.links[i].efficiency for individual segments")
+        return self.links[0].efficiency
+
     @cached_property
     def space(self) -> TensorSpace:
-        """Keep both local factors even when a coupling is set to zero."""
-        return TensorSpace(self.upstream.basis.hs * self.downstream.basis.hs)
+        """Keep all physical factors in registration order, even at zero coupling."""
+        return TensorSpace(q.ProductSpace.create(*(node.basis.hs for node in self.nodes)))
 
-    @property
+    @cached_property
     def H0(self):
-        return self.upstream.H0 + self.downstream.H0
+        return sum((node.H0 for node in self.nodes), q.ZeroOperator)
 
-    @property
+    @cached_property
     def H_drive(self):
-        return self.upstream.H_drive + self.downstream.H_drive
+        return sum((node.H_drive for node in self.nodes), q.ZeroOperator)
 
     @property
     def scattering_verified(self):
-        return self.upstream.scattering_verified and self.downstream.scattering_verified
+        return all(node.scattering_verified for node in self.nodes)
+
+    def prefix(self, count: int) -> "CascadeModel":
+        """Rebuild the first count nodes with the same incident field and links."""
+        if type(count) is not int or not 1 <= count <= len(self.nodes):
+            raise ValueError(f"Prefix length must be between 1 and {len(self.nodes)}")
+        if count == len(self.nodes):
+            return self
+        return chain(self.nodes[:count], ports=self.line_ports[:count],
+                     links=self.links[:count - 1], input_amplitude=self.input_amplitude)
 
     def coupling(self, output: str) -> q.Operator:
         """Output operator, including the coherent displacement, if present."""
@@ -116,8 +169,8 @@ class CascadeModel:
         return self.slh.L[self.output_ports.index(output), 0]
 
     def simplify(self, expr):
-        """Simplify on the physical domain 0 <= efficiency <= 1."""
-        return _simplify(expr, self.efficiency)
+        """Simplify on the physical domain 0 <= efficiency <= 1 of each link."""
+        return _simplify(expr, self.links)
 
     def drift(self, observable: q.Operator) -> q.Operator:
         """Adjoint generator on an observable with no explicit time derivative."""
@@ -130,6 +183,102 @@ class CascadeModel:
         return self.simplify(jump.dag() * jump)
 
 
+def chain(nodes: Iterable[Node | NodeModel], *, links: Iterable[Link] | None = None,
+          ports: Sequence[str] | None = None, input_amplitude=0) -> CascadeModel:
+    """Connect N nodes in propagation order along one selected port per node.
+
+    The default ports are all named 'line'. Provide exactly N-1 links or
+    omit links for ideal propagation. Each explicit efficiency, including
+    unity, reserves its own vacuum input and loss output. Other local ports
+    remain external. A coherent input is applied once at the entrance.
+    """
+    if any(isinstance(items, Set) for items in (nodes, ports, links)):
+        raise TypeError("Nodes, ports and links must be ordered")
+    models = tuple(_snapshot(node) for node in nodes)
+    n = len(models)
+    if not models:
+        raise ValueError("A chain needs at least one node")
+    if len({node.basis.id for node in models}) != n:
+        raise ValueError("A cascade requires distinct node identifiers")
+    if any(node.time != models[0].time for node in models):
+        raise ValueError("All nodes must use the same time symbol")
+    if isinstance(ports, str):
+        raise TypeError("Provide a sequence with one port name per node")
+    names = ("line",) * n if ports is None else tuple(ports)
+    if len(names) != n:
+        raise ValueError(f"Expected {n} port names, one per node")
+    segments = (Link(),) * (n - 1) if links is None else tuple(links)
+    if len(segments) != n - 1:
+        raise ValueError(f"Expected {n - 1} links for {n} nodes")
+    if not all(isinstance(link, Link) for link in segments):
+        raise TypeError("Each segment must be a Link")
+    beta = _scalar(input_amplitude)
+    selected = [_port_index(node, name) for node, name in zip(models, names)]
+    reference = models[0].field_frequencies[selected[0]]
+    for node, i in zip(models[1:], selected[1:]):
+        if sp.simplify(reference - node.field_frequencies[i]) != 0:
+            raise ValueError(
+                f"Different field reference frequencies at {node.basis.id}.{node.ports[i]}"
+            )
+
+    # Reserve the through channel first, then one independent arm per lossy
+    # link. Number arms by physical segment, even if earlier links are ideal.
+    inputs = [f"{models[0].basis.id}.{names[0]}"]
+    outputs = [f"{models[-1].basis.id}.{names[-1]}"]
+    refs = [reference]
+    link_slots, losses = [], []
+    for k, link in enumerate(segments, 1):
+        slots = [0]
+        loss = None
+        if link.efficiency is not None:
+            slots.append(len(inputs))
+            suffix = "" if n == 2 else f"_{k}"
+            loss = "link_loss" + suffix
+            inputs.append("vacuum" + suffix)
+            outputs.append(loss)
+            refs.append(reference)
+        link_slots.append(slots)
+        losses.append(loss)
+
+    node_slots = []
+    for node, i in zip(models, selected):
+        slots = []
+        for j, name in enumerate(node.ports):
+            if j == i:
+                slots.append(0)
+            else:
+                slots.append(len(inputs))
+                label = f"{node.basis.id}.{name}"
+                inputs.append(label)
+                outputs.append(label)
+                refs.append(node.field_frequencies[j])
+        node_slots.append(slots)
+
+    size = len(inputs)
+    if len(set(inputs)) != size or len(set(outputs)) != size:
+        raise ValueError("Ambiguous external port names")
+    bare = _embed(models[0].slh, node_slots[0], size)
+    for k, link in enumerate(segments):
+        line = _embed(link.slh, link_slots[k], size)
+        following = _embed(models[k + 1].slh, node_slots[k + 1], size)
+        # Feed the whole preceding field through the next link. The series
+        # product couples the next node to every emitter reaching it.
+        bare = following.series_with_slh(line.series_with_slh(bare))
+
+    local_h = sum((node.slh.H for node in models), q.ZeroOperator)
+    h_cascade = _simplify(bare.H - local_h, segments)
+    network, h_input = bare, q.ZeroOperator
+    if beta != 0:
+        displaced = bare.coherent_input(beta, *([0] * (size - 1)))
+        h_input = _simplify(displaced.H - bare.H, segments)
+        network = q.SLH(displaced.S, displaced.L, bare.H + h_input)
+
+    return CascadeModel(
+        models, names, segments, tuple(losses), beta, tuple(inputs), tuple(outputs),
+        tuple(refs), network, h_cascade, h_input,
+    )
+
+
 def cascade(upstream: Node | NodeModel, downstream: Node | NodeModel, *,
             out_port: str = "line", in_port: str = "line", phase=0,
             efficiency=None, input_amplitude=0) -> CascadeModel:
@@ -140,61 +289,5 @@ def cascade(upstream: Node | NodeModel, downstream: Node | NodeModel, *,
     input_amplitude is the coherent amplitude incident on the first port
     of the resulting network, in inverse square root seconds.
     """
-    a, b = _snapshot(upstream), _snapshot(downstream)
-    if a.basis.id == b.basis.id:
-        raise ValueError("A cascade requires distinct node identifiers")
-    if a.time != b.time:
-        raise ValueError("Both nodes must use the same time symbol")
-    i, j = _port_index(a, out_port), _port_index(b, in_port)
-    reference = a.field_frequencies[i]
-    if sp.simplify(reference - b.field_frequencies[j]) != 0:
-        raise ValueError("The connected ports have different field reference frequencies")
-    phase = _real(phase, "Phase")
-    beta = _scalar(input_amplitude)
-    if efficiency is not None:
-        efficiency = _scalar(efficiency)
-        _check_efficiency(efficiency)
-
-    inputs = [f"{a.basis.id}.{out_port}"]
-    outputs = [f"{b.basis.id}.{in_port}"]
-    refs = [reference]
-    if efficiency is not None:
-        inputs.append("vacuum")
-        outputs.append("link_loss")
-        refs.append(reference)
-    link_slots = list(range(len(inputs)))
-
-    def route(model, selected):
-        slots = []
-        for k, name in enumerate(model.ports):
-            if k == selected:
-                slots.append(0)
-            else:
-                slots.append(len(inputs))
-                label = f"{model.basis.id}.{name}"
-                inputs.append(label)
-                outputs.append(label)
-                refs.append(model.field_frequencies[k])
-        return slots
-
-    a_slots, b_slots = route(a, i), route(b, j)
-    size = len(inputs)
-    first = _embed(a.slh, a_slots, size)
-    line = _embed(_link(phase, efficiency), link_slots, size)
-    second = _embed(b.slh, b_slots, size)
-
-    # Only channel 0 traverses both nodes. The series rule supplies the
-    # cross Hamiltonian, including any nontrivial downstream scattering.
-    bare = second.series_with_slh(line.series_with_slh(first))
-    h_cascade = _simplify(bare.H - a.slh.H - b.slh.H, efficiency)
-    network = bare
-    h_input = q.ZeroOperator
-    if beta != 0:
-        displaced = bare.coherent_input(beta, *([0] * (size - 1)))
-        h_input = _simplify(displaced.H - bare.H, efficiency)
-        network = q.SLH(displaced.S, displaced.L, bare.H + h_input)
-
-    return CascadeModel(
-        a, b, phase, efficiency, beta, tuple(inputs), tuple(outputs), tuple(refs),
-        network, h_cascade, h_input,
-    )
+    return chain((upstream, downstream), ports=(out_port, in_port),
+                 links=(Link(phase, efficiency),), input_amplitude=input_amplitude)
