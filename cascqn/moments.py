@@ -1,0 +1,215 @@
+"""Exact closure of equal-time expectations in a finite local operator basis."""
+
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+from functools import cached_property
+
+import sympy as sp
+
+from . import qnet as q
+from .cascade import CascadeModel
+from .node import Node, NodeModel
+from .spaces import TensorSpace
+
+
+_Model = NodeModel | CascadeModel
+
+
+def _space(model: _Model) -> TensorSpace:
+    if isinstance(model, CascadeModel):
+        return model.space
+    return TensorSpace(model.basis.hs)
+
+
+def _flux(model: _Model, name: str) -> q.Operator:
+    jump = model.coupling(name)
+    return jump.dag() * jump
+
+
+def _basis_terms(product):
+    """Replace each site's first projector by I minus all its other projectors."""
+    factors = product.operands if isinstance(product, q.OperatorTimes) else (product,)
+    terms = {q.IdentityOperator: 1}
+    for op in factors:
+        if op == q.IdentityOperator:
+            continue
+        if not isinstance(op, q.LocalSigma):
+            raise ValueError(f"Expected products of local matrix units, got {op!r}")
+        if op.index_j == op.index_k == 0:
+            # Factors are on distinct sites after expansion by QNET.
+            extra = {}
+            for label in op.space.basis_labels[1:]:
+                proj = q.LocalSigma(label, label, hs=op.space)
+                extra.update({key * proj: -sign for key, sign in terms.items()})
+            terms.update(extra)
+        else:
+            terms = {key * op: sign for key, sign in terms.items()}
+    return terms
+
+
+def _coordinates(model: _Model, op: q.Operator) -> dict[q.Operator, sp.Expr]:
+    """Collect equal terms before testing which coefficients actually survive."""
+    if not isinstance(op, q.Operator):
+        raise TypeError("Each observable must be a QNET operator")
+    if not op.space.is_tensor_factor_of(_space(model).full_space):
+        raise ValueError("Observable acts outside the model space")
+    expanded = op.expand()
+    summands = expanded.operands if isinstance(expanded, q.OperatorPlus) else (expanded,)
+    coefficients = defaultdict(lambda: sp.S.Zero)
+    for term in summands:
+        if term == q.ZeroOperator:
+            continue
+        coeff = sp.S.One
+        if isinstance(term, q.ScalarTimesOperator):
+            coeff, term = sp.sympify(term.coeff), term.term
+        for key, sign in _basis_terms(term).items():
+            coefficients[key] += sign * coeff
+    simplify = model.simplify if isinstance(model, CascadeModel) else sp.simplify
+    result = {}
+    for key, coeff in coefficients.items():
+        value = simplify(coeff)
+        if value.is_zero is not True:
+            result[key] = value
+    return result
+
+
+@dataclass(frozen=True)
+class MomentSystem:
+    """A closed affine system d m/dt = A m + b for normalized states.
+
+    Each entry of moments is the expectation of the corresponding operator.
+    Layers group the seed operators and successive rounds of dependencies.
+    Adjoint pairs are kept as separate entries in this complex representation.
+    """
+
+    model: _Model
+    layers: tuple[tuple[q.Operator, ...], ...]
+    A: sp.ImmutableSparseMatrix
+    b: sp.ImmutableSparseMatrix
+
+    @property
+    def time(self):
+        if isinstance(self.model, CascadeModel):
+            return self.model.upstream.time
+        return self.model.time
+
+    @cached_property
+    def operators(self):
+        return tuple(op for layer in self.layers for op in layer)
+
+    @cached_property
+    def _index(self):
+        return {op: i for i, op in enumerate(self.operators)}
+
+    @cached_property
+    def moments(self):
+        return sp.ImmutableMatrix(
+            len(self.operators), 1, lambda i, _: sp.Function(f"m_{i + 1}")(self.time)
+        )
+
+    @cached_property
+    def rhs(self):
+        return self.A * self.moments + self.b
+
+    @cached_property
+    def equations(self):
+        return tuple(sp.Eq(m.diff(self.time), f) for m, f in zip(self.moments, self.rhs))
+
+    def _evaluate(self, observable, *, derivative):
+        result = sp.S.Zero
+        for op, coeff in _coordinates(self.model, observable).items():
+            if op == q.IdentityOperator:
+                result += coeff.diff(self.time) if derivative else coeff
+                continue
+            if op not in self._index:
+                raise ValueError(
+                    f"{op} is outside this closure. Include the observable "
+                    "or its output port in close_moments().")
+            i = self._index[op]
+            if derivative:
+                result += coeff.diff(self.time) * self.moments[i] + coeff * self.rhs[i]
+            else:
+                result += coeff * self.moments[i]
+        return result
+
+    def mean(self, observable: q.Operator) -> sp.Expr:
+        """Express an expectation using only the closed set of moments."""
+        return self._evaluate(observable, derivative=False)
+
+    def derivative(self, observable: q.Operator) -> sp.Expr:
+        """Total derivative of a mean, including explicit time dependence."""
+        return self._evaluate(observable, derivative=True)
+
+    def flux(self, output: str) -> sp.Expr:
+        """Mean photon flux at a named port, including coherent displacement."""
+        return self.mean(_flux(self.model, output))
+
+    def initial_values(self, rho: sp.MatrixBase) -> dict[sp.Expr, sp.Expr]:
+        """Map moments to Tr(rho O) for a normalized state in tensor basis order.
+
+        Only the shape is checked. The caller supplies a physical density matrix.
+        """
+        space = _space(self.model)
+        if not isinstance(rho, sp.MatrixBase) or rho.shape != (space.dimension,) * 2:
+            raise ValueError(f"Expected a {space.dimension} x {space.dimension} density matrix")
+        return {m: sp.trace(rho * space.matrix(op))
+                for m, op in zip(self.moments, self.operators)}
+
+
+def close_moments(
+    model: Node | _Model,
+    observables: q.Operator | Iterable[q.Operator] = (),
+    *,
+    outputs: str | Iterable[str] = (),
+) -> MomentSystem:
+    """Close requested observables and output fluxes under the adjoint generator.
+
+    Only reached products of local matrix units are generated. The identity
+    contributes a constant, so a D-dimensional model needs at most D**2 - 1
+    entries. No factorization or numerical truncation is performed.
+    """
+    if isinstance(model, Node):
+        model = model.compile()
+    if not isinstance(model, (NodeModel, CascadeModel)):
+        raise TypeError("Expected a Node, NodeModel or CascadeModel")
+    if isinstance(observables, q.Operator):
+        observables = (observables,)
+    if isinstance(outputs, str):
+        outputs = (outputs,)
+    seeds = [*observables, *(_flux(model, name) for name in outputs)]
+    if not seeds:
+        raise ValueError("Request at least one observable or output port")
+
+    # Discover dependencies breadth first. Each column index is assigned once.
+    index = {}
+    layers = []
+    entries, offsets = {}, {}
+    pending = []
+
+    def register(op):
+        if op != q.IdentityOperator and op not in index:
+            index[op] = len(index)
+            pending.append(op)
+
+    for seed in seeds:
+        for op in _coordinates(model, seed):
+            register(op)
+    while pending:
+        layer, pending = tuple(pending), []
+        layers.append(layer)
+        for op in layer:
+            i = index[op]
+            drift = model.slh.symbolic_heisenberg_eom(op, expand_simplify=False)
+            for term, coeff in _coordinates(model, drift).items():
+                if term == q.IdentityOperator:
+                    offsets[i, 0] = coeff
+                else:
+                    register(term)
+                    entries[i, index[term]] = coeff
+
+    n = len(index)
+    return MomentSystem(
+        model, tuple(layers),
+        sp.ImmutableSparseMatrix(n, n, entries), sp.ImmutableSparseMatrix(n, 1, offsets)
+    )
