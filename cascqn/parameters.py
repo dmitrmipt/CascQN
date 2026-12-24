@@ -130,12 +130,8 @@ class ParameterRegistry:
         self._by_symbol[symbol] = param
         return symbol
 
-    def substitute(self, expr, values: Mapping[sp.Expr, object]):
-        """Specialize SymPy or QNET expressions without modifying the original.
-
-        Resolve links such as {gamma_A: gamma, gamma: 0} before evaluating
-        the model. Validate the resolved values, including time envelopes.
-        """
+    def resolve(self, values: Mapping[sp.Expr, object]) -> dict[sp.Expr, sp.Expr]:
+        """Resolve parameter aliases and validate values before binding a model."""
         raw = {}
         for key, value in values.items():
             if key not in self._by_symbol:
@@ -165,6 +161,11 @@ class ParameterRegistry:
 
         for key in raw:
             resolve(key)
+        return resolved
+
+    def substitute(self, expr, values: Mapping[sp.Expr, object]):
+        """Specialize SymPy or QNET expressions without modifying the original."""
+        resolved = self.resolve(values)
         if isinstance(expr, (sp.Expr, sp.MatrixBase)):
             return expr.subs(resolved)
         if isinstance(expr, q.Expression):
