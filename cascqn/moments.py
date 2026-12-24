@@ -9,15 +9,16 @@ import sympy as sp
 
 from . import qnet as q
 from .cascade import CascadeModel
+from .network import SymbolicModel
 from .node import Node, NodeModel
 from .spaces import TensorSpace
 
 
-_Model = NodeModel | CascadeModel
+_Model = NodeModel | CascadeModel | SymbolicModel
 
 
 def _space(model: _Model) -> TensorSpace:
-    if isinstance(model, CascadeModel):
+    if not isinstance(model, NodeModel):
         return model.space
     return TensorSpace(model.basis.hs)
 
@@ -65,7 +66,7 @@ def _coordinates(model: _Model, op: q.Operator) -> dict[q.Operator, sp.Expr]:
             coeff, term = sp.sympify(term.coeff), term.term
         for key, sign in _basis_terms(term).items():
             coefficients[key] += sign * coeff
-    simplify = model.simplify if isinstance(model, CascadeModel) else sp.simplify
+    simplify = sp.simplify if isinstance(model, NodeModel) else model.simplify
     result = {}
     for key, coeff in coefficients.items():
         value = simplify(coeff)
@@ -169,8 +170,8 @@ def close_moments(
     """
     if isinstance(model, Node):
         model = model.compile()
-    if not isinstance(model, (NodeModel, CascadeModel)):
-        raise TypeError("Expected a Node, NodeModel or CascadeModel")
+    if not isinstance(model, _Model):
+        raise TypeError("Expected a Node, NodeModel, CascadeModel or SymbolicModel")
     if isinstance(observables, q.Operator):
         observables = (observables,)
     if isinstance(outputs, str):

@@ -94,8 +94,56 @@ def _simplify(expr, links):
     return expr.expand().simplify_scalar(func=scalar)
 
 
+def _finish_slh(bare, nodes, links, amplitudes):
+    """Separate propagation and coherent input from the local Hamiltonians."""
+    local_h = sum((node.slh.H for node in nodes), q.ZeroOperator)
+    h_cascade = _simplify(bare.H - local_h, links)
+    if all(beta == 0 for beta in amplitudes):
+        return bare, h_cascade, q.ZeroOperator
+    displaced = bare.coherent_input(*amplitudes)
+    h_input = _simplify(displaced.H - bare.H, links)
+    return q.SLH(displaced.S, displaced.L, bare.H + h_input), h_cascade, h_input
+
+
+class _CompositeModel:
+    """Observables shared by compiled chains and directed networks."""
+
+    nodes: tuple[NodeModel, ...]
+    slh: q.SLH
+    output_ports: tuple[str, ...]
+
+    @cached_property
+    def space(self) -> TensorSpace:
+        """Keep all physical factors in registration order, even at zero coupling."""
+        return TensorSpace(q.ProductSpace.create(*(node.basis.hs for node in self.nodes)))
+
+    @cached_property
+    def H0(self):
+        return sum((node.H0 for node in self.nodes), q.ZeroOperator)
+
+    @cached_property
+    def H_drive(self):
+        return sum((node.H_drive for node in self.nodes), q.ZeroOperator)
+
+    def coupling(self, output: str) -> q.Operator:
+        """Output operator, including the coherent displacement, if present."""
+        if output not in self.output_ports:
+            raise KeyError(f"Unknown output {output!r}, available {self.output_ports}")
+        return self.slh.L[self.output_ports.index(output), 0]
+
+    def drift(self, observable: q.Operator) -> q.Operator:
+        """Adjoint generator on an observable with no explicit time derivative."""
+        rhs = self.slh.symbolic_heisenberg_eom(observable, expand_simplify=False)
+        return self.simplify(rhs)
+
+    def flux(self, output: str) -> q.Operator:
+        """Normally ordered output intensity operator for vacuum fluctuations."""
+        jump = self.coupling(output)
+        return self.simplify(jump.dag() * jump)
+
+
 @dataclass(frozen=True)
-class CascadeModel:
+class CascadeModel(_CompositeModel):
     """Compiled linear cascade, ordered from the first to the last emitter."""
 
     nodes: tuple[NodeModel, ...]
@@ -136,22 +184,13 @@ class CascadeModel:
             raise AttributeError("Use model.links[i].efficiency for individual segments")
         return self.links[0].efficiency
 
-    @cached_property
-    def space(self) -> TensorSpace:
-        """Keep all physical factors in registration order, even at zero coupling."""
-        return TensorSpace(q.ProductSpace.create(*(node.basis.hs for node in self.nodes)))
-
-    @cached_property
-    def H0(self):
-        return sum((node.H0 for node in self.nodes), q.ZeroOperator)
-
-    @cached_property
-    def H_drive(self):
-        return sum((node.H_drive for node in self.nodes), q.ZeroOperator)
-
     @property
     def scattering_verified(self):
         return all(node.scattering_verified for node in self.nodes)
+
+    def simplify(self, expr):
+        """Simplify on the physical domain 0 <= efficiency <= 1 of each link."""
+        return _simplify(expr, self.links)
 
     def prefix(self, count: int) -> "CascadeModel":
         """Rebuild the first count nodes with the same incident field and links."""
@@ -161,26 +200,6 @@ class CascadeModel:
             return self
         return chain(self.nodes[:count], ports=self.line_ports[:count],
                      links=self.links[:count - 1], input_amplitude=self.input_amplitude)
-
-    def coupling(self, output: str) -> q.Operator:
-        """Output operator, including the coherent displacement, if present."""
-        if output not in self.output_ports:
-            raise KeyError(f"Unknown output {output!r}, available {self.output_ports}")
-        return self.slh.L[self.output_ports.index(output), 0]
-
-    def simplify(self, expr):
-        """Simplify on the physical domain 0 <= efficiency <= 1 of each link."""
-        return _simplify(expr, self.links)
-
-    def drift(self, observable: q.Operator) -> q.Operator:
-        """Adjoint generator on an observable with no explicit time derivative."""
-        rhs = self.slh.symbolic_heisenberg_eom(observable, expand_simplify=False)
-        return self.simplify(rhs)
-
-    def flux(self, output: str) -> q.Operator:
-        """Normally ordered output intensity operator for vacuum fluctuations."""
-        jump = self.coupling(output)
-        return self.simplify(jump.dag() * jump)
 
 
 def chain(nodes: Iterable[Node | NodeModel], *, links: Iterable[Link] | None = None,
@@ -265,13 +284,8 @@ def chain(nodes: Iterable[Node | NodeModel], *, links: Iterable[Link] | None = N
         # product couples the next node to every emitter reaching it.
         bare = following.series_with_slh(line.series_with_slh(bare))
 
-    local_h = sum((node.slh.H for node in models), q.ZeroOperator)
-    h_cascade = _simplify(bare.H - local_h, segments)
-    network, h_input = bare, q.ZeroOperator
-    if beta != 0:
-        displaced = bare.coherent_input(beta, *([0] * (size - 1)))
-        h_input = _simplify(displaced.H - bare.H, segments)
-        network = q.SLH(displaced.S, displaced.L, bare.H + h_input)
+    amplitudes = [beta] + [sp.S.Zero] * (size - 1)
+    network, h_cascade, h_input = _finish_slh(bare, models, segments, amplitudes)
 
     return CascadeModel(
         models, names, segments, tuple(losses), beta, tuple(inputs), tuple(outputs),

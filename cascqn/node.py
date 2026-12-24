@@ -47,7 +47,17 @@ def _clean(op):
     return op.expand().simplify_scalar()
 
 
-def _scattering(site, ports, matrix):
+def _port_names(ports):
+    if isinstance(ports, str) or not isinstance(ports, Sequence):
+        raise TypeError("Ports must be an ordered sequence of names")
+    if any(not isinstance(p, str) or not p or p != p.strip() for p in ports):
+        raise ValueError("Each port needs a non-empty name")
+    if len(set(ports)) != len(ports):
+        raise ValueError("Duplicate port name")
+    return tuple(ports)
+
+
+def _scattering(hs, ports, matrix):
     """Normalize the port matrix and check both unitarity identities.
 
     Only an inconclusive operator identity requires a local matrix expansion.
@@ -63,7 +73,7 @@ def _scattering(site, ports, matrix):
     def element(value):
         if not isinstance(value, q.Operator):
             return _scalar(value) * q.IdentityOperator
-        if not value.space.is_tensor_factor_of(site.hs):
+        if not value.space.is_tensor_factor_of(hs):
             raise ValueError("Scattering operator acts outside the node")
         return value
 
@@ -75,7 +85,7 @@ def _scattering(site, ports, matrix):
                 residual = _clean(product[i, j] - (q.IdentityOperator if i == j else q.ZeroOperator))
                 if residual == q.ZeroOperator:
                     continue
-                entries = q.convert_to_sympy_matrix(residual, full_space=site.hs)
+                entries = q.convert_to_sympy_matrix(residual, full_space=hs)
                 for entry in entries:
                     zero = sp.simplify(entry).is_zero
                     if zero is False:
@@ -212,18 +222,12 @@ class Node:
                  ports: Sequence[str] = (), scattering=None, time=None):
         if not isinstance(basis, LocalBasis):
             raise TypeError("Expected a registered local basis")
-        if isinstance(ports, str) or not isinstance(ports, Sequence):
-            raise TypeError("Ports must be an ordered sequence of names")
-        if any(not isinstance(p, str) or not p or p != p.strip() for p in ports):
-            raise ValueError("Each port needs a non-empty name")
-        if len(set(ports)) != len(ports):
-            raise ValueError("Duplicate port name")
         self.basis = basis
         self.time = sp.Symbol("t", real=True) if time is None else time
         if not isinstance(self.time, sp.Symbol) or self.time.is_real is not True:
             raise ValueError("Time must be a real SymPy symbol")
-        self.ports = tuple(ports)
-        self._scattering, self._verified = _scattering(basis, self.ports, scattering)
+        self.ports = _port_names(ports)
+        self._scattering, self._verified = _scattering(basis.hs, self.ports, scattering)
         self._couplings = dict.fromkeys(self.ports, q.ZeroOperator)
         self._harmonics = []
         self._drive_count = 0
