@@ -55,7 +55,7 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
     rho = initial_state.proj() if initial_state.isket else initial_state
     e_ops = {key: observable(op) for key, op in obs.items()}
     e_ops.update({name: numeric.flux(name) for name in ports})
-    checks = 0
+    checks = h_checks = 0
     if isinstance(numeric, QuTiPEquation):
         # The supplied generator already includes all dissipative processes.
         # Its physical detector fields must not be applied a second time.
@@ -64,6 +64,7 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
             checks = numeric.validate(times)
         solver = "qutip.liouvillian"
     else:
+        h_checks = numeric.validate(times)
         h, jumps = numeric.H, numeric.c_ops
         solver = "qutip.mesolve"
     if any(isinstance(op, qt.QobjEvo) for op in [h, *jumps]):
@@ -84,9 +85,12 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
             return np.asarray([qt.expect(operator(t), state) for t, state in zip(times, states)])
         return np.asarray(qt.expect(operator, states))
 
+    trace_error = abs(result.final_state.tr() - 1)
+    if (h_checks or checks) and (not np.isfinite(trace_error) or trace_error > 1e-6):
+        raise ValueError(f"Trace error after integration: {trace_error:g}")
     diagnostics = {"sites": numeric.space.ids, "dimension": numeric.space.dimension,
                    "options": settings, "generator_checks": checks, "stats": result.stats,
-                   "trace_error": abs(result.final_state.tr() - 1)}
+                   "hamiltonian_checks": h_checks, "trace_error": trace_error}
     return SimulationResult(
         model, times, numeric.values, {name: np.asarray(result.e_data[name]) for name in obs},
         {name: np.asarray(result.e_data[name]) for name in ports}, solver, diagnostics,

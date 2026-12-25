@@ -14,6 +14,7 @@ import sympy as sp
 
 from . import qnet as q
 from ._coefficients import Bindings
+from ._scattering import ATOL
 from .cascade import CascadeModel
 from .master import MasterEquation
 from .network import SymbolicModel
@@ -119,6 +120,29 @@ class QuTiPModel(_QuTiPBase):
     """Hamiltonian and physical jumps in the original tensor basis."""
 
     H: Qobj | QobjEvo
+
+    def validate(self, times=(0,), *, atol=ATOL):
+        """Check the total Hamiltonian for Hermiticity at the given times."""
+        import qutip as qt
+
+        if not np.isfinite(atol) or atol < 0:
+            raise ValueError("Expected a nonnegative finite tolerance")
+        varying = isinstance(self.H, qt.QobjEvo)
+        count = 0
+        for t in times:
+            hamiltonian = self.H(t) if varying else self.H
+            scale = float(hamiltonian.norm("max"))
+            defect = float((hamiltonian - hamiltonian.dag()).norm("max"))
+            if not np.isfinite(scale) or not np.isfinite(defect):
+                raise ValueError(f"Non-finite Hamiltonian at t={t}")
+            if defect > atol * max(1.0, scale):
+                raise ValueError(f"Hamiltonian must be Hermitian at t={t}")
+            count += 1
+            if not varying:
+                break
+        if not count:
+            raise ValueError("At least one validation time is required")
+        return count
 
     @property
     def c_ops(self) -> list[Qobj | QobjEvo]:
