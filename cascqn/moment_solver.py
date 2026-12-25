@@ -8,7 +8,7 @@ from . import qnet as q
 from ._coefficients import Bindings
 from ._dependencies import dependencies
 from .moments import MomentValues, _check_projectors, _coordinates, _flux, _space
-from .pulses import _max_step
+from .pulses import _edges, _max_step, _segments
 from .results import SimulationResult
 from .states import _Preparation, _levels, _state_array
 
@@ -68,7 +68,7 @@ def _system_matrix(system, bindings):
     return matrix, changing
 
 
-def _integrate(system, initial, times, values, registry, obs, ports, settings):
+def _integrate(system, initial, times, values, registry, obs, ports, settings, breakpoints):
     from scipy.integrate import solve_ivp
     from scipy.sparse.linalg import expm_multiply
 
@@ -77,7 +77,8 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
     readouts = [*obs.values(), *(_flux(source, name) for name in ports)]
     required = system.required_parameters | dependencies(system.time, *readouts)
     bindings = Bindings(source, values, registry, system.time, dynamic=True, required=required)
-    bindings.validate(times)
+    edges, one_sided = _edges(times, bindings.values, breakpoints)
+    bindings.validate(np.union1d(times, edges))
     vector = np.append(_initial(system, initial, bindings), 1.0 + 0j)
     if settings.pop("strict_bounds", False):
         _check_projectors(system.operators, vector[:-1])
@@ -127,8 +128,11 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
             data = np.stack([expm_multiply(matrix * dt, vector) for dt in elapsed], axis=1)
             solver = "scipy.expm_multiply"
         raw = data
+        segments = [raw]
     else:
         def rhs(t, y):
+            if one_sided:
+                t = min(hi, max(lo, t))
             for func, positions in changing.items():
                 matrix.data[positions] = func(t)
             return matrix @ y
@@ -137,11 +141,17 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
         settings.setdefault("atol", 1e-11)
         if changing:
             settings.setdefault("max_step", _max_step(times, bindings.values))
-        raw = solve_ivp(rhs, (times[0], times[-1]), vector, method=method,
-                        t_eval=times, **settings)
-        if not raw.success or raw.y.shape[1] != len(times):
-            raise RuntimeError(f"Incomplete integration: {raw.message}")
-        data = raw.y
+        segments, chunks = [], []
+        for grid, keep in _segments(times, edges):
+            lo, hi = np.nextafter(grid[[0, -1]], grid[[-1, 0]])
+            raw = solve_ivp(rhs, (grid[0], grid[-1]), vector, method=method,
+                            t_eval=grid, **settings)
+            if not raw.success or raw.y.shape[1] != len(grid):
+                raise RuntimeError(f"Incomplete integration: {raw.message}")
+            segments.append(raw)
+            chunks.append(raw.y[:, keep])
+            vector = raw.y[:, -1]
+        data = np.concatenate(chunks, axis=1) if len(chunks) > 1 else raw.y
         solver = f"scipy.solve_ivp/{method}"
 
     def series(parts):
@@ -157,10 +167,11 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
     diagnostics = {"sites": space.ids, "dimension": space.dimension,
                    "required_parameters": required,
                    "unchecked_parameters": frozenset(bindings.unchecked),
+                   "breakpoints": tuple(edges[1:-1]),
                    "variables": len(system.operators), "nonzero_entries": matrix.nnz,
                    "options": {"method": method, **settings}}
     return SimulationResult(
         system, times, bindings.values, {key: series(requested[key]) for key in obs},
         {key: series(requested[key]) for key in ports}, solver, diagnostics, raw=raw,
-        moment_values=data[:-1], _evaluate=evaluate,
+        raw_segments=tuple(segments), moment_values=data[:-1], _evaluate=evaluate,
     )

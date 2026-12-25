@@ -43,3 +43,33 @@ class SampledPulse:
             return np.interp(t, self.times, self.samples, left=0, right=0)
         index = np.searchsorted(self.times, t, side="right") - 1
         return np.where((index < 0) | (t > self.times[-1]), 0, self.samples[index])
+
+
+def _edges(times, parameters, breakpoints):
+    """Keep absolute times. The same list may be reused for partial runs."""
+    if isinstance(breakpoints, SampledPulse):
+        breakpoints = breakpoints.times
+    raw = np.asarray([] if breakpoints is None else breakpoints)
+    if raw.ndim != 1 or np.iscomplexobj(raw):
+        raise ValueError("Breakpoints must be a sequence of real times")
+    points = np.asarray(raw, dtype=float)
+    if not np.isfinite(points).all() or np.any(np.diff(points) <= 0):
+        raise ValueError("Breakpoints must be finite and strictly increasing")
+    tables = [pulse.times for pulse in parameters.values()
+              if isinstance(pulse, SampledPulse) and pulse.kind == "previous"]
+    knots = np.concatenate([points, *tables])
+    interior = knots[(knots > times[0]) & (knots < times[-1])]
+    edges = np.unique(np.r_[times[0], interior, times[-1]])
+    return edges, bool(len(knots))
+
+
+def _segments(times, edges):
+    """Yield integration grids and slices keeping each requested instant once."""
+    if len(edges) == 2:
+        yield times, slice(None)
+        return
+    for i, (left, right) in enumerate(zip(edges, edges[1:])):
+        start = np.searchsorted(times, left, side="right")
+        stop = np.searchsorted(times, right)
+        grid = np.r_[left, times[start:stop], right]
+        yield grid, slice(int(i != 0), None if times[stop] == right else -1)

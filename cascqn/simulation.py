@@ -6,19 +6,22 @@ import numpy as np
 
 from .moments import MomentSystem
 from .node import Node
-from .pulses import _max_step
+from .pulses import _edges, _max_step, _segments
 from .qutip_backend import QuTiPEquation, QuTiPModel, to_qutip
 from .results import SimulationResult, _requests, _time_grid
 
 
 def simulate(model, initial, times, *, values=None, registry=None, observables=None,
-             outputs=(), store_states=False, options=None, check_generator=True):
+             outputs=(), store_states=False, options=None, check_generator=True,
+             breakpoints=None):
     """Propagate from times[0], selecting the solver from the supplied model.
 
     Products use {site: level}. Kets, density matrices, mixtures and
     superpositions are accepted. Times are in seconds. For a MomentSystem,
     use options={'method': 'expm' or 'DOP853', ...} to override automatic
     method selection. Otherwise options are forwarded to QuTiP.
+    Supply absolute breakpoints for discontinuous callbacks. For smooth
+    narrow pulses use options={"max_step": ...} to specify the time scale.
     """
     times = _time_grid(times)
     obs, ports = _requests(observables, outputs)
@@ -29,7 +32,8 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
         from .moment_solver import _integrate
         if store_states:
             raise ValueError("Moments alone do not provide a state history")
-        return _integrate(model, initial, times, values, registry, obs, ports, settings)
+        return _integrate(model, initial, times, values, registry, obs, ports, settings,
+                          breakpoints)
 
     if isinstance(model, Node):
         model = model.compile()
@@ -50,7 +54,9 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
             return op
         return numeric.operator(op)
 
-    numeric._bindings.validate(times)
+    edges, one_sided = _edges(times, numeric.values, breakpoints)
+    samples = np.union1d(times, edges)
+    numeric._bindings.validate(samples)
     initial_state = numeric.state(initial)
     rho = initial_state.proj() if initial_state.isket else initial_state
     e_ops = {key: observable(op) for key, op in obs.items()}
@@ -61,10 +67,10 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
         # Its physical detector fields must not be applied a second time.
         h, jumps = numeric.generator, []
         if check_generator:
-            checks = numeric.validate(times)
+            checks = numeric.validate(samples)
         solver = "qutip.liouvillian"
     else:
-        h_checks = numeric.validate(times)
+        h_checks = numeric.validate(samples)
         h, jumps = numeric.H, numeric.c_ops
         solver = "qutip.mesolve"
     if any(isinstance(op, qt.QobjEvo) for op in [h, *jumps]):
@@ -74,10 +80,29 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
     settings.setdefault("rtol", 1e-8)
     settings.setdefault("atol", 1e-10)
     settings.setdefault("normalize_output", False)
-    result = qt.mesolve(h, rho, times, c_ops=jumps, e_ops=e_ops,
-                        options={**settings, "store_final_state": True,
-                                 "store_states": store_states})
-    states = tuple(result.states) if store_states else None
+    def restricted(op, grid):
+        # Adaptive QuTiP integrators can evaluate beyond the requested endpoint.
+        # Only the generator is one-sided. Detectors see the actual sample time.
+        if not one_sided or not isinstance(op, qt.QobjEvo):
+            return op
+        lo, hi = np.nextafter(grid[[0, -1]], grid[[-1, 0]])
+        return qt.QobjEvo(lambda t: op(min(hi, max(lo, t))))
+
+    segments = []
+    saved = []
+    series = {name: [] for name in e_ops}
+    for grid, keep in _segments(times, edges):
+        result = qt.mesolve(restricted(h, grid), rho, grid,
+                            c_ops=[restricted(j, grid) for j in jumps], e_ops=e_ops,
+                            options={**settings, "store_final_state": True,
+                                     "store_states": store_states})
+        segments.append(result)
+        rho = result.final_state
+        if store_states:
+            saved.extend(result.states[keep])
+        for name in series:
+            series[name].extend(result.e_data[name][keep])
+    states = tuple(saved) if store_states else None
 
     def evaluate(op, is_output):
         operator = numeric.flux(op) if is_output else observable(op)
@@ -89,11 +114,12 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
     if (h_checks or checks) and (not np.isfinite(trace_error) or trace_error > 1e-6):
         raise ValueError(f"Trace error after integration: {trace_error:g}")
     diagnostics = {"sites": numeric.space.ids, "dimension": numeric.space.dimension,
+                   "breakpoints": tuple(edges[1:-1]),
                    "options": settings, "generator_checks": checks, "stats": result.stats,
                    "hamiltonian_checks": h_checks, "trace_error": trace_error}
     return SimulationResult(
-        model, times, numeric.values, {name: np.asarray(result.e_data[name]) for name in obs},
-        {name: np.asarray(result.e_data[name]) for name in ports}, solver, diagnostics,
-        raw=result, states=states, final_state=result.final_state,
+        model, times, numeric.values, {name: np.asarray(series[name]) for name in obs},
+        {name: np.asarray(series[name]) for name in ports}, solver, diagnostics,
+        raw=result, raw_segments=tuple(segments), states=states, final_state=result.final_state,
         _evaluate=evaluate if store_states else None,
     )

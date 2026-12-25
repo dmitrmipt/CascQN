@@ -45,6 +45,7 @@ class SimulationResult:
     final_state: object | None = field(default=None, repr=False)
     moment_values: np.ndarray | None = field(default=None, repr=False)
     _evaluate: Callable | None = field(default=None, repr=False)
+    raw_segments: tuple = field(default=(), repr=False)
 
     def __getitem__(self, name):
         """Look up a requested observable or flux."""
