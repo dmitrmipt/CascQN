@@ -75,6 +75,36 @@ def _coordinates(model: _Model, op: q.Operator) -> dict[q.Operator, sp.Expr]:
     return result
 
 
+def _check_projectors(operators, values):
+    for op, value in zip(operators, values, strict=True):
+        factors = op.operands if isinstance(op, q.OperatorTimes) else (op,)
+        if all(part.j == part.k for part in factors):
+            if not sp.sympify(value).is_number:
+                raise ValueError("Strict projector bounds require numerical values")
+            z = complex(value)
+            if abs(z.imag) > 1e-12 or not -1e-12 <= z.real <= 1+1e-12:
+                raise ValueError(f"Expected projector {op} in [0, 1], got {value}")
+
+
+class MomentValues(dict):
+    """SymPy substitutions carrying the ordered tensor basis and moment labels."""
+
+    def __init__(self, system, values):
+        super().__init__(zip(system.moments, values, strict=True))
+        self.space = _space(system.model)
+        self.operators = system.operators
+        self._labels = tuple(system.moments)
+
+    def ordered(self, system):
+        """Match by operator, including a permutation of the same closure."""
+        if self.space != _space(system.model) or set(self.operators) != set(system.operators):
+            raise ValueError("Different moment basis or operators. Recompute initial_values")
+        if set(self) != set(self._labels):
+            raise ValueError("Missing or unexpected initial moments")
+        labels = dict(zip(self.operators, self._labels))
+        return [self[labels[op]] for op in system.operators]
+
+
 @dataclass(frozen=True)
 class MomentSystem:
     """A closed affine system d m/dt = A m + b for normalized states.
@@ -144,16 +174,18 @@ class MomentSystem:
         """Mean photon flux at a named port, including coherent displacement."""
         return self.mean(_flux(self.model, output))
 
-    def initial_values(self, rho: sp.MatrixBase) -> dict[sp.Expr, sp.Expr]:
+    def initial_values(self, rho: sp.MatrixBase, *, strict=False) -> MomentValues:
         """Map moments to Tr(rho O) for a normalized state in tensor basis order.
 
-        Only the shape is checked. The caller supplies a physical density matrix.
+        Strict mode checks projector ranges, not positivity of the full state.
         """
         space = _space(self.model)
         if not isinstance(rho, sp.MatrixBase) or rho.shape != (space.dimension,) * 2:
             raise ValueError(f"Expected a {space.dimension} x {space.dimension} density matrix")
-        return {m: sp.trace(rho * space.matrix(op))
-                for m, op in zip(self.moments, self.operators)}
+        values = [sp.trace(rho * space.matrix(op)) for op in self.operators]
+        if strict:
+            _check_projectors(self.operators, values)
+        return MomentValues(self, values)
 
 
 def close_moments(

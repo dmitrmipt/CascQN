@@ -6,7 +6,7 @@ import numpy as np
 
 from . import qnet as q
 from ._coefficients import Bindings
-from .moments import _coordinates, _flux, _space
+from .moments import MomentValues, _check_projectors, _coordinates, _flux, _space
 from .pulses import _max_step
 from .results import SimulationResult
 from .states import _Preparation, _levels, _state_array
@@ -15,8 +15,10 @@ from .states import _Preparation, _levels, _state_array
 def _initial(system, spec, bindings):
     space = _space(system.model)
     if isinstance(spec, Mapping):
-        if set(spec) == set(system.moments):
-            data = [bindings.coefficient(spec[key]) for key in system.moments]
+        if isinstance(spec, MomentValues) or set(spec) == set(system.moments):
+            values = (spec.ordered(system) if isinstance(spec, MomentValues)
+                      else [spec[key] for key in system.moments])
+            data = [bindings.coefficient(value) for value in values]
             if any(callable(v) for v in data):
                 raise ValueError("Initial moments must be numerical constants")
             return np.asarray(data, dtype=complex)
@@ -74,6 +76,8 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
     bindings = Bindings(source, values, registry, system.time, dynamic=True)
     bindings.validate(times)
     vector = np.append(_initial(system, initial, bindings), 1.0 + 0j)
+    if settings.pop("strict_bounds", False):
+        _check_projectors(system.operators, vector[:-1])
     matrix, changing = _system_matrix(system, bindings)
     index = {op: i for i, op in enumerate(system.operators)}
     index[q.IdentityOperator] = len(index)
