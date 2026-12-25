@@ -27,6 +27,34 @@ if TYPE_CHECKING:
     from qutip import Qobj, QobjEvo
 
 
+DEFAULT_VALIDATION_BYTES = 512 * 1024**2
+
+
+def _validation_grid(times):
+    raw = tuple(times)
+    if np.iscomplexobj(raw):
+        raise ValueError("Validation times must be real")
+    grid = np.asarray(raw, dtype=float)
+    if (grid.ndim != 1 or not len(grid) or not np.isfinite(grid).all()
+            or np.any(np.diff(grid) <= 0)):
+        raise ValueError("Provide finite, strictly increasing validation times")
+    return grid
+
+
+def _validation_budget(d, max_bytes):
+    # Dense generator, Choi, projections, eigenproblem and temporary copies.
+    # The same workspace is reused for successive samples.
+    estimated = 8 * np.dtype(complex).itemsize * int(d)**4
+    if max_bytes is not None:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a nonnegative integer or None")
+        if estimated > max_bytes:
+            raise MemoryError(f"D={d} requires approximately {estimated} bytes for validation, "
+                              f"exceeding max_bytes={max_bytes}. Use the SLH solver or "
+                              "increase validation_max_bytes if memory permits.")
+    return estimated
+
+
 def _operator(op, space, bindings):
     """Separate constant tensor factors from scalar coefficients just once."""
     import qutip as qt
@@ -126,6 +154,7 @@ class QuTiPModel(_QuTiPBase):
 
         if not np.isfinite(atol) or atol < 0:
             raise ValueError("Expected a nonnegative finite tolerance")
+        times = _validation_grid(times)
         varying = isinstance(self.H, qt.QobjEvo)
         count = 0
         for t in times:
@@ -139,8 +168,6 @@ class QuTiPModel(_QuTiPBase):
             count += 1
             if not varying:
                 break
-        if not count:
-            raise ValueError("At least one validation time is required")
         return count
 
     @property
@@ -157,7 +184,7 @@ class QuTiPEquation(_QuTiPBase):
 
     generator: Qobj | QobjEvo
 
-    def validate(self, times=(0,), *, atol=1e-9):
+    def validate(self, times=(0,), *, atol=ATOL, max_bytes=DEFAULT_VALIDATION_BYTES):
         """Check trace, Hermiticity and conditional CP at the specified times.
 
         The finite-dimensional test uses a dense projected Choi matrix.
@@ -165,7 +192,11 @@ class QuTiPEquation(_QuTiPBase):
         """
         import qutip as qt
 
+        if not np.isfinite(atol) or atol < 0:
+            raise ValueError("Expected a nonnegative finite tolerance")
+        times = _validation_grid(times)
         d = self.space.dimension
+        _validation_budget(d, max_bytes)
         identity = np.eye(d).reshape(-1)
         proj = np.eye(d*d) - np.outer(identity, identity) / d
         varying = isinstance(self.generator, qt.QobjEvo)
@@ -186,8 +217,6 @@ class QuTiPEquation(_QuTiPBase):
             count += 1
             if not varying:
                 break
-        if not count:
-            raise ValueError("At least one validation time is required")
         return count
 
 

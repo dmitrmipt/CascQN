@@ -36,11 +36,24 @@ def _initial(system, spec, bindings):
 
     state = _state_array(space, spec, bindings.fixed)
 
+    # Each closure term has at most one matrix unit per site. In the
+    # spectator factors bra and ket indices must agree.
+    dims = tuple(hs.dimension for hs in space.full_space.local_factors)
+    axes = {name: i for i, name in enumerate(space.ids)}
+    tensor = state.reshape(dims * state.ndim)
+
     def average(op):
-        mat = np.asarray(space.matrix(op), dtype=complex)
+        row, col = [slice(None)] * len(dims), [slice(None)] * len(dims)
+        factors = op.operands if isinstance(op, q.OperatorTimes) else (op,)
+        for part in factors:
+            axis = axes[part.space.label]
+            row[axis], col[axis] = part.index_j, part.index_k
         if state.ndim == 1:
-            return np.vdot(state, mat @ state)
-        return np.einsum("ij,ji->", mat, state)
+            return np.vdot(tensor[tuple(row)], tensor[tuple(col)])
+        # Tr(rho |j><k|) = sum_s rho[k,s; j,s]. Repeated axis labels
+        # take the diagonal of the view without reshaping it into a copy.
+        labels = list(range(len(dims) - len(factors)))
+        return np.einsum(tensor[tuple(col + row)], labels + labels, [])
 
     return np.asarray([average(op) for op in system.operators], dtype=complex)
 
@@ -68,7 +81,8 @@ def _system_matrix(system, bindings):
     return matrix, changing
 
 
-def _integrate(system, initial, times, values, registry, obs, ports, settings, breakpoints):
+def _integrate(system, initial, times, values, registry, obs, ports, settings, breakpoints,
+               validation_times):
     from scipy.integrate import solve_ivp
     from scipy.sparse.linalg import expm_multiply
 
@@ -78,7 +92,10 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
     required = system.required_parameters | dependencies(system.time, *readouts)
     bindings = Bindings(source, values, registry, system.time, dynamic=True, required=required)
     edges, one_sided = _edges(times, bindings.values, breakpoints)
-    bindings.validate(np.union1d(times, edges))
+    samples = np.union1d(times, edges)
+    if validation_times is not None:
+        samples = np.union1d(samples, validation_times)
+    bindings.validate(samples)
     vector = np.append(_initial(system, initial, bindings), 1.0 + 0j)
     if settings.pop("strict_bounds", False):
         _check_projectors(system.operators, vector[:-1])
@@ -167,6 +184,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
     diagnostics = {"sites": space.ids, "dimension": space.dimension,
                    "required_parameters": required,
                    "unchecked_parameters": frozenset(bindings.unchecked),
+                   "binding_times": tuple(samples),
                    "breakpoints": tuple(edges[1:-1]),
                    "variables": len(system.operators), "nonzero_entries": matrix.nnz,
                    "options": {"method": method, **settings}}
