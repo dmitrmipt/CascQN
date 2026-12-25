@@ -94,20 +94,21 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
     settings.setdefault("rtol", 1e-8)
     settings.setdefault("atol", 1e-10)
     settings.setdefault("normalize_output", False)
-    def restricted(op, grid):
+
+    def restricted(op, limits):
         # Adaptive QuTiP integrators can evaluate beyond the requested endpoint.
         # Only the generator is one-sided. Detectors see the actual sample time.
         if not one_sided or not isinstance(op, qt.QobjEvo):
             return op
-        lo, hi = np.nextafter(grid[[0, -1]], grid[[-1, 0]])
+        lo, hi = limits
         return qt.QobjEvo(lambda t: op(min(hi, max(lo, t))))
 
     segments = []
     saved = []
     series = {name: [] for name in e_ops}
-    for grid, keep in _segments(times, edges):
-        result = qt.mesolve(restricted(h, grid), rho, grid,
-                            c_ops=[restricted(j, grid) for j in jumps], e_ops=e_ops,
+    for grid, keep, limits in _segments(times, edges):
+        result = qt.mesolve(restricted(h, limits), rho, grid,
+                            c_ops=[restricted(j, limits) for j in jumps], e_ops=e_ops,
                             options={**settings, "store_final_state": True,
                                      "store_states": store_states})
         segments.append(result)

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Callable
 
 import numpy as np
@@ -36,8 +37,8 @@ class SimulationResult:
     model: object
     times: np.ndarray
     parameters: Mapping
-    expectations: dict[str, np.ndarray]
-    fluxes: dict[str, np.ndarray]
+    expectations: Mapping[str, np.ndarray]
+    fluxes: Mapping[str, np.ndarray]
     solver: str
     diagnostics: dict
     raw: object = field(repr=False)
@@ -46,6 +47,18 @@ class SimulationResult:
     moment_values: np.ndarray | None = field(default=None, repr=False)
     _evaluate: Callable | None = field(default=None, repr=False)
     raw_segments: tuple = field(default=(), repr=False)
+
+    def __post_init__(self):
+        # The arrays are produced internally. Freeze them in place to avoid
+        # duplicating a potentially large moment history.
+        self.times.flags.writeable = False
+        if self.moment_values is not None:
+            self.moment_values.flags.writeable = False
+        for attr in ("expectations", "fluxes"):
+            fields = dict(getattr(self, attr))
+            for series in fields.values():
+                series.flags.writeable = False
+            object.__setattr__(self, attr, MappingProxyType(fields))
 
     def __getitem__(self, name):
         """Look up a requested observable or flux."""

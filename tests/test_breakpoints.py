@@ -158,3 +158,17 @@ def test_wrapped_pi_pulse_convergence_and_continuation(drive, use_moments):
         right = simulate(model, left.final_state, [0.416, 1], **kwargs)
         assert right["P"][0] == pytest.approx(0.5, abs=1e-6)
         assert right["P"][-1] == pytest.approx(1, abs=1e-6)
+
+
+@pytest.mark.parametrize("use_moments", [False, True])
+def test_independent_microsecond_grids_no_sub_ulp_steps(drive, use_moments):
+    _, site, field, atom = drive
+    pe = site.projector(1)
+    model = close_moments(atom, pe) if use_moments else atom
+    times = np.linspace(0, 2e-6, 401)
+    knots = np.linspace(0, 2e-6, 17)
+    assert np.any(times[::25] != knots)
+    pulse = SampledPulse(knots, np.full(17, np.pi/2e-6), kind="previous")
+    run = simulate(model, {"Q": 0}, times, values={field: pulse}, observables={"P": pe})
+    np.testing.assert_array_equal(run.times, times)
+    np.testing.assert_allclose(run["P"], np.sin(np.pi*times/4e-6)**2, atol=2e-6)

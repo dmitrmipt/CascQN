@@ -116,7 +116,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
     elapsed = times - times[0]
     steps = np.diff(times)
     uniform = np.allclose(steps, steps[0], rtol=1e-12, atol=0)
-    method = settings.pop("method", "auto")
+    requested_method = method = settings.pop("method", "auto")
     if method == "auto":
         if changing or settings:
             method = "DOP853"
@@ -142,7 +142,12 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
             data = expm_multiply(matrix, vector, start=0, stop=elapsed[-1], num=len(times)).T
             solver = "scipy.expm_multiply"
         else:
-            data = np.stack([expm_multiply(matrix * dt, vector) for dt in elapsed], axis=1)
+            # The augmented generator is constant. Propagate the previous
+            # column by the local interval instead of restarting at t0.
+            data = np.empty((len(vector), len(times)), dtype=complex, order="F")
+            data[:, 0] = vector
+            for i, dt in enumerate(steps, start=1):
+                data[:, i] = expm_multiply(matrix * dt, data[:, i-1])
             solver = "scipy.expm_multiply"
         raw = data
         segments = [raw]
@@ -159,8 +164,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
         if changing:
             settings.setdefault("max_step", _max_step(times, bindings.values))
         segments, chunks = [], []
-        for grid, keep in _segments(times, edges):
-            lo, hi = np.nextafter(grid[[0, -1]], grid[[-1, 0]])
+        for grid, keep, (lo, hi) in _segments(times, edges):
             raw = solve_ivp(rhs, (grid[0], grid[-1]), vector, method=method,
                             t_eval=grid, **settings)
             if not raw.success or raw.y.shape[1] != len(grid):
@@ -170,6 +174,8 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
             vector = raw.y[:, -1]
         data = np.concatenate(chunks, axis=1) if len(chunks) > 1 else raw.y
         solver = f"scipy.solve_ivp/{method}"
+
+    data.flags.writeable = False
 
     def series(parts):
         values = np.zeros(len(times), dtype=complex)
@@ -184,7 +190,10 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
     diagnostics = {"sites": space.ids, "dimension": space.dimension,
                    "required_parameters": required,
                    "unchecked_parameters": frozenset(bindings.unchecked),
-                   "binding_times": tuple(samples),
+                   "binding_checks": len(samples),
+                   "method_requested": requested_method,
+                   "method_used": "expm_multiply" if solver == "scipy.expm_multiply" else method,
+                   "affine_error": float(np.max(np.abs(data[-1] - 1))),
                    "breakpoints": tuple(edges[1:-1]),
                    "variables": len(system.operators), "nonzero_entries": matrix.nnz,
                    "options": {"method": method, **settings}}

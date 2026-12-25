@@ -66,10 +66,25 @@ def _edges(times, parameters, breakpoints):
 def _segments(times, edges):
     """Yield integration grids and slices keeping each requested instant once."""
     if len(edges) == 2:
-        yield times, slice(None)
+        yield times, slice(None), np.nextafter(edges, edges[::-1])
         return
-    for i, (left, right) in enumerate(zip(edges, edges[1:])):
+
+    # Independent linspace calls can represent the same instant a few ULPs
+    # apart. Avoid a spurious, unintegrable step while keeping the detector
+    # grid exact and the generator on the correct side of the original knot.
+    aligned = edges.copy()
+    idx = np.searchsorted(times, edges)
+    for offset in (0, -1):
+        near = times[np.maximum(idx + offset, 0)]
+        match = np.abs(near - edges) <= 8 * np.abs(np.spacing(edges))
+        aligned[match] = near[match]
+    if np.any(np.diff(aligned) <= 0):
+        raise ValueError("Breakpoints too close to resolve on this time grid")
+
+    for i, (left, right) in enumerate(zip(aligned, aligned[1:])):
         start = np.searchsorted(times, left, side="right")
         stop = np.searchsorted(times, right)
         grid = np.r_[left, times[start:stop], right]
-        yield grid, slice(int(i != 0), None if times[stop] == right else -1)
+        bounds = edges[i:i+2]
+        keep = slice(int(i != 0), None if times[stop] == right else -1)
+        yield grid, keep, np.nextafter(bounds, bounds[::-1])
