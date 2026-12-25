@@ -9,24 +9,8 @@ import sympy as sp
 
 from . import qnet as q
 from ._dependencies import dependencies
-from .cascade import CascadeModel
-from .network import SymbolicModel
-from .node import Node, NodeModel
-from .spaces import TensorSpace
-
-
-_Model = NodeModel | CascadeModel | SymbolicModel
-
-
-def _space(model: _Model) -> TensorSpace:
-    if not isinstance(model, NodeModel):
-        return model.space
-    return TensorSpace(model.basis.hs)
-
-
-def _flux(model: _Model, name: str) -> q.Operator:
-    jump = model.coupling(name)
-    return jump.dag() * jump
+from ._model import _Model
+from .node import Node
 
 
 def _basis_terms(product):
@@ -54,7 +38,7 @@ def _coordinates(model: _Model, op: q.Operator) -> dict[q.Operator, sp.Expr]:
     """Collect equal terms before testing which coefficients actually survive."""
     if not isinstance(op, q.Operator):
         raise TypeError("Each observable must be a QNET operator")
-    if not op.space.is_tensor_factor_of(_space(model).full_space):
+    if not op.space.is_tensor_factor_of(model.space.full_space):
         raise ValueError("Observable acts outside the model space")
     expanded = op.expand()
     summands = expanded.operands if isinstance(expanded, q.OperatorPlus) else (expanded,)
@@ -67,10 +51,9 @@ def _coordinates(model: _Model, op: q.Operator) -> dict[q.Operator, sp.Expr]:
             coeff, term = sp.sympify(term.coeff), term.term
         for key, sign in _basis_terms(term).items():
             coefficients[key] += sign * coeff
-    simplify = sp.simplify if isinstance(model, NodeModel) else model.simplify
     result = {}
     for key, coeff in coefficients.items():
-        value = simplify(coeff)
+        value = model.simplify(coeff)
         if value.is_zero is not True:
             result[key] = value
     return result
@@ -92,13 +75,13 @@ class MomentValues(dict):
 
     def __init__(self, system, values):
         super().__init__(zip(system.moments, values, strict=True))
-        self.space = _space(system.model)
+        self.space = system.model.space
         self.operators = system.operators
         self._labels = tuple(system.moments)
 
     def ordered(self, system):
         """Match by operator, including a permutation of the same closure."""
-        if self.space != _space(system.model) or set(self.operators) != set(system.operators):
+        if self.space != system.model.space or set(self.operators) != set(system.operators):
             raise ValueError("Different moment basis or operators. Recompute initial_values")
         if set(self) != set(self._labels):
             raise ValueError("Missing or unexpected initial moments")
@@ -178,14 +161,14 @@ class MomentSystem:
 
     def flux(self, output: str) -> sp.Expr:
         """Mean photon flux at a named port, including coherent displacement."""
-        return self.mean(_flux(self.model, output))
+        return self.mean(self.model.flux(output))
 
     def initial_values(self, rho: sp.MatrixBase, *, strict=False) -> MomentValues:
         """Map moments to Tr(rho O) for a normalized state in tensor basis order.
 
         Strict mode checks projector ranges, not positivity of the full state.
         """
-        space = _space(self.model)
+        space = self.model.space
         if not isinstance(rho, sp.MatrixBase) or rho.shape != (space.dimension,) * 2:
             raise ValueError(f"Expected a {space.dimension} x {space.dimension} density matrix")
         values = [sp.trace(rho * space.matrix(op)) for op in self.operators]
@@ -214,7 +197,7 @@ def close_moments(
         observables = (observables,)
     if isinstance(outputs, str):
         outputs = (outputs,)
-    seeds = [*observables, *(_flux(model, name) for name in outputs)]
+    seeds = [*observables, *(model.flux(name) for name in outputs)]
     if not seeds:
         raise ValueError("Request at least one observable or output port")
 

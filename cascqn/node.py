@@ -7,10 +7,10 @@ from functools import cached_property
 import sympy as sp
 
 from . import qnet as q
-from ._dependencies import slh_dependencies
+from ._model import _Model
 from ._scattering import verified
 from .parameters import _scalar
-from .spaces import LocalBasis
+from .spaces import LocalBasis, TensorSpace
 
 
 def _real(value, name):
@@ -98,7 +98,7 @@ class DriveTerm:
 
 
 @dataclass(frozen=True)
-class NodeModel:
+class NodeModel(_Model):
     """A snapshot of one node. The port order also indexes field references."""
 
     basis: LocalBasis
@@ -113,10 +113,32 @@ class NodeModel:
     field_frequencies: tuple[sp.Expr, ...]
     discarded: tuple[DriveTerm, ...] = ()
 
+    def __post_init__(self):
+        n = len(_port_names(self.ports))
+        if (self.scattering.shape != (n, n) or len(self.couplings) != n
+                or len(self.field_frequencies) != n):
+            raise ValueError("Inconsistent port, coupling, scattering or frequency dimensions")
+        if len(self.level_frequencies) != len(self.basis.levels):
+            raise ValueError("Expected one frequency per level")
+        for op in (self.H0, *self.couplings, *self.scattering.matrix.flat):
+            if not isinstance(op, q.Operator) or not op.space.is_tensor_factor_of(self.basis.hs):
+                raise ValueError("Expected local node operators")
+        # A frame shift subtracts diagonal energies. Off-diagonal terms
+        # must be declared as harmonics to rotate their phases as well.
+        terms = self.H0.operands if isinstance(self.H0, q.OperatorPlus) else (self.H0,)
+        for term in terms:
+            op = term.term if isinstance(term, q.ScalarTimesOperator) else term
+            if op not in (q.ZeroOperator, q.IdentityOperator) and not (
+                    isinstance(op, q.LocalSigma) and op.j == op.k):
+                raise ValueError("H0 must be diagonal in the node basis")
+
+    @cached_property
+    def space(self):
+        return TensorSpace(self.basis.hs)
+
     @property
-    def required_parameters(self):
-        """Scalar symbols and applied time functions needed for this model."""
-        return slh_dependencies(self)
+    def output_ports(self):
+        return self.ports
 
     @cached_property
     def H_drive(self):

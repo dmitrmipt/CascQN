@@ -2,47 +2,20 @@
 
 from collections.abc import Iterable, Sequence, Set
 from dataclasses import dataclass
-from functools import cached_property
 
 import sympy as sp
 
 from . import qnet as q
-from ._dependencies import slh_dependencies
+from ._assembly import _CompositeModel, _embed, _finish_slh, _snapshot
+from ._model import _simplify
 from .node import Node, NodeModel, _real
 from .parameters import _check_efficiency, _scalar
-from .spaces import TensorSpace
-
-
-def _snapshot(node: Node | NodeModel) -> NodeModel:
-    if isinstance(node, Node):
-        return node.compile()
-    if isinstance(node, NodeModel):
-        return node
-    raise TypeError("Expected a Node or compiled NodeModel")
 
 
 def _port_index(model: NodeModel, name: str) -> int:
     if name not in model.ports:
         raise KeyError(f"{model.basis.id}: unknown port {name!r}, available {model.ports}")
     return model.ports.index(name)
-
-
-def _embed(component: q.SLH, slots: list[int], size: int) -> q.SLH:
-    """Route a component's ports into a common channel order.
-
-    Unused slots pass straight through. Apply the same permutation to both
-    axes of S and to L, even when a selected port is not the first one.
-    """
-    if slots == list(range(size)):
-        return component
-    s = [[q.IdentityOperator if i == j else q.ZeroOperator for j in range(size)]
-         for i in range(size)]
-    l = [[q.ZeroOperator] for _ in range(size)]
-    for i, row in enumerate(slots):
-        l[row][0] = component.L[i, 0]
-        for j, col in enumerate(slots):
-            s[row][col] = component.S[i, j]
-    return q.SLH(s, l, component.H)
 
 
 @dataclass(frozen=True)
@@ -75,79 +48,6 @@ class Link:
         return q.SLH([[self.transmission, -z * b], [b, a]], [[0], [0]], 0)
 
 
-def _simplify(expr, links):
-    # Nonnegative eta alone does not tell SymPy that 1-eta is nonnegative.
-    rules = {}
-    for link in links:
-        if link.efficiency is not None:
-            r = sp.sqrt(1 - link.efficiency)
-            if r.is_real is not True:
-                rules[sp.conjugate(r)] = r
-
-    def scalar(x):
-        # QNET supplies either a SymPy expression or a ScalarValue wrapper.
-        return sp.simplify(sp.sympify(x).xreplace(rules))
-
-    if isinstance(expr, sp.MatrixBase):
-        return expr.applyfunc(scalar)
-    if isinstance(expr, sp.Basic):
-        return scalar(expr)
-    return expr.expand().simplify_scalar(func=scalar)
-
-
-def _finish_slh(bare, nodes, links, amplitudes):
-    """Separate propagation and coherent input from the local Hamiltonians."""
-    local_h = sum((node.slh.H for node in nodes), q.ZeroOperator)
-    h_cascade = _simplify(bare.H - local_h, links)
-    if all(beta == 0 for beta in amplitudes):
-        return bare, h_cascade, q.ZeroOperator
-    displaced = bare.coherent_input(*amplitudes)
-    h_input = _simplify(displaced.H - bare.H, links)
-    return q.SLH(displaced.S, displaced.L, bare.H + h_input), h_cascade, h_input
-
-
-class _CompositeModel:
-    """Observables shared by compiled chains and directed networks."""
-
-    nodes: tuple[NodeModel, ...]
-    slh: q.SLH
-    output_ports: tuple[str, ...]
-
-    @property
-    def required_parameters(self):
-        """Scalar symbols and applied time functions needed for this model."""
-        return slh_dependencies(self)
-
-    @cached_property
-    def space(self) -> TensorSpace:
-        """Keep all physical factors in registration order, even at zero coupling."""
-        return TensorSpace(q.ProductSpace.create(*(node.basis.hs for node in self.nodes)))
-
-    @cached_property
-    def H0(self):
-        return sum((node.H0 for node in self.nodes), q.ZeroOperator)
-
-    @cached_property
-    def H_drive(self):
-        return sum((node.H_drive for node in self.nodes), q.ZeroOperator)
-
-    def coupling(self, output: str) -> q.Operator:
-        """Output operator, including the coherent displacement, if present."""
-        if output not in self.output_ports:
-            raise KeyError(f"Unknown output {output!r}, available {self.output_ports}")
-        return self.slh.L[self.output_ports.index(output), 0]
-
-    def drift(self, observable: q.Operator) -> q.Operator:
-        """Adjoint generator on an observable with no explicit time derivative."""
-        rhs = self.slh.symbolic_heisenberg_eom(observable, expand_simplify=False)
-        return self.simplify(rhs)
-
-    def flux(self, output: str) -> q.Operator:
-        """Normally ordered output intensity operator for vacuum fluctuations."""
-        jump = self.coupling(output)
-        return self.simplify(jump.dag() * jump)
-
-
 @dataclass(frozen=True)
 class CascadeModel(_CompositeModel):
     """Compiled linear cascade, ordered from the first to the last emitter."""
@@ -163,6 +63,14 @@ class CascadeModel(_CompositeModel):
     slh: q.SLH
     H_cascade: q.Operator
     H_input: q.Operator
+
+    def __post_init__(self):
+        if not self.nodes or len(self.links) != len(self.nodes)-1:
+            raise ValueError("A chain needs at least one node and N-1 links")
+        if len(self.line_ports) != len(self.nodes) or any(
+                name not in node.ports for node, name in zip(self.nodes, self.line_ports)):
+            raise ValueError("Expected one selected line port per node")
+        self._check_ports(self.links, self.field_frequencies)
 
     @property
     def efficiencies(self):

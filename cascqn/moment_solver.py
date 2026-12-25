@@ -7,14 +7,14 @@ import numpy as np
 from . import qnet as q
 from ._coefficients import Bindings
 from ._dependencies import dependencies
-from .moments import MomentValues, _check_projectors, _coordinates, _flux, _space
+from .moments import MomentValues, _check_projectors, _coordinates
 from .pulses import _edges, _max_step, _segments
 from .results import SimulationResult
 from .states import _Preparation, _levels, _state_array
 
 
 def _initial(system, spec, bindings):
-    space = _space(system.model)
+    space = system.model.space
     if isinstance(spec, Mapping):
         if isinstance(spec, MomentValues) or set(spec) == set(system.moments):
             values = (spec.ordered(system) if isinstance(spec, MomentValues)
@@ -73,8 +73,8 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
     from scipy.sparse.linalg import expm_multiply
 
     source = system.model
-    space = _space(source)
-    readouts = [*obs.values(), *(_flux(source, name) for name in ports)]
+    space = source.space
+    readouts = [*obs.values(), *(source.flux(name) for name in ports)]
     required = system.required_parameters | dependencies(system.time, *readouts)
     bindings = Bindings(source, values, registry, system.time, dynamic=True, required=required)
     edges, one_sided = _edges(times, bindings.values, breakpoints)
@@ -95,7 +95,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
         return parts
 
     requested = {name: expansion(op) for name, op in obs.items()}
-    requested.update({name: expansion(_flux(source, name)) for name in ports})
+    requested.update({name: expansion(source.flux(name)) for name in ports})
     elapsed = times - times[0]
     steps = np.diff(times)
     uniform = np.allclose(steps, steps[0], rtol=1e-12, atol=0)
@@ -162,7 +162,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings, b
         return np.real_if_close(values, tol=1000)
 
     def evaluate(op, is_output):
-        return series(expansion(_flux(source, op) if is_output else op))
+        return series(expansion(source.flux(op) if is_output else op))
 
     diagnostics = {"sites": space.ids, "dimension": space.dimension,
                    "required_parameters": required,

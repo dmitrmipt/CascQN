@@ -28,7 +28,8 @@ class LocalBasis:
             return self.levels[level]
         if isinstance(level, str) and level in self.levels:
             return level
-        raise ValueError(f"{self.id}: unknown level {level!r} in {self.levels}")
+        raise ValueError(f"{self.id}: unknown level {level!r} in {self.levels}. "
+                         "Use zero-based integer positions or string labels")
 
     def sigma(self, target: str | int, source: str | int) -> q.LocalSigma:
         """Return |target><source|. Integer arguments are zero-based positions."""

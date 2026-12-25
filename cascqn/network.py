@@ -7,7 +7,9 @@ from graphlib import CycleError, TopologicalSorter
 import sympy as sp
 
 from . import qnet as q
-from .cascade import Link, _CompositeModel, _embed, _finish_slh, _simplify, _snapshot
+from ._assembly import _CompositeModel, _embed, _finish_slh, _snapshot
+from ._model import _simplify
+from .cascade import Link
 from .node import Node, NodeModel, _frequency, _port_names, _real, _scattering
 from .parameters import _scalar
 
@@ -47,6 +49,12 @@ class SymbolicModel(_CompositeModel):
     slh: q.SLH
     H_cascade: q.Operator
     H_input: q.Operator
+
+    def __post_init__(self):
+        if self.nodes != tuple(c for _, c in self.components if isinstance(c, NodeModel)):
+            raise ValueError("Nodes do not match network components")
+        self._check_ports(tuple(edge.link for edge in self.connections),
+                          self.input_frequencies, self.output_frequencies, self.input_amplitudes)
 
     @property
     def scattering_verified(self):

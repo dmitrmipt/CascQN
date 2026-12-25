@@ -9,7 +9,6 @@ from ._dependencies import dependencies
 from .cascade import CascadeModel
 from .network import SymbolicModel
 from .node import Node, NodeModel, _port_names
-from .spaces import TensorSpace
 
 
 @dataclass(frozen=True)
@@ -34,8 +33,6 @@ class MasterEquation:
 
     @property
     def space(self):
-        if isinstance(self.model, NodeModel):
-            return TensorSpace(self.model.basis.hs)
         return self.model.space
 
     @property
@@ -73,6 +70,5 @@ def master_equation(model):
         model = model.compile()
     if not isinstance(model, (NodeModel, CascadeModel, SymbolicModel)):
         raise TypeError("Expected a node, chain or network model")
-    ports = model.ports if isinstance(model, NodeModel) else model.output_ports
     return MasterEquation(model, model.slh.symbolic_liouvillian(),
-                          {name: model.coupling(name) for name in ports})
+                          {name: model.coupling(name) for name in model.output_ports})

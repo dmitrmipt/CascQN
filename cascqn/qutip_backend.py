@@ -20,7 +20,6 @@ from .master import MasterEquation
 from .network import SymbolicModel
 from .node import Node, NodeModel, _port_names
 from .parameters import ParameterRegistry
-from .qnet.convert.to_qutip import convert_to_qutip
 from .spaces import TensorSpace
 from .states import _qutip_state
 
@@ -44,7 +43,7 @@ def _operator(op, space, bindings):
         if isinstance(term, q.ScalarTimesOperator):
             factor = bindings.coefficient(term.coeff)
             term = term.term
-        matrix = convert_to_qutip(term, full_space=space.full_space)
+        matrix = q.convert_to_qutip(term, full_space=space.full_space)
         if callable(factor):
             varying.append([matrix, factor])
         else:
@@ -224,10 +223,7 @@ def to_qutip(model: Node | NodeModel | CascadeModel | SymbolicModel | q.SLH | Ma
             raise ValueError("Only bare SLH triples accept space, time or output_ports")
         if isinstance(model, MasterEquation):
             space, time = model.space, model.time
-        elif isinstance(model, NodeModel):
-            space, names = TensorSpace(model.basis.hs), model.ports
-            slh, time = model.slh, model.time
-        elif isinstance(model, (CascadeModel, SymbolicModel)):
+        elif isinstance(model, (NodeModel, CascadeModel, SymbolicModel)):
             space, names = model.space, model.output_ports
             slh, time = model.slh, model.time
         else:
