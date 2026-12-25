@@ -8,6 +8,7 @@ from functools import cached_property
 import sympy as sp
 
 from . import qnet as q
+from ._dependencies import dependencies
 from .cascade import CascadeModel
 from .network import SymbolicModel
 from .node import Node, NodeModel
@@ -122,6 +123,11 @@ class MomentSystem:
     @property
     def time(self):
         return self.model.time
+
+    @cached_property
+    def required_parameters(self):
+        """Dependencies of the closed equations before specifying readouts."""
+        return dependencies(self.time, *self.A.todok().values(), *self.b.todok().values())
 
     @cached_property
     def operators(self):

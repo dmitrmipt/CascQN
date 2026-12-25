@@ -7,6 +7,7 @@ from functools import cached_property
 import sympy as sp
 
 from . import qnet as q
+from ._dependencies import slh_dependencies
 from .node import Node, NodeModel, _real
 from .parameters import _check_efficiency, _scalar
 from .spaces import TensorSpace
@@ -112,6 +113,11 @@ class _CompositeModel:
     slh: q.SLH
     output_ports: tuple[str, ...]
 
+    @property
+    def required_parameters(self):
+        """Scalar symbols and applied time functions needed for this model."""
+        return slh_dependencies(self)
+
     @cached_property
     def space(self) -> TensorSpace:
         """Keep all physical factors in registration order, even at zero coupling."""
@@ -157,6 +163,10 @@ class CascadeModel(_CompositeModel):
     slh: q.SLH
     H_cascade: q.Operator
     H_input: q.Operator
+
+    @property
+    def efficiencies(self):
+        return tuple(link.efficiency for link in self.links if link.efficiency is not None)
 
     @property
     def upstream(self):

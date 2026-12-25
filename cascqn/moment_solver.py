@@ -6,6 +6,7 @@ import numpy as np
 
 from . import qnet as q
 from ._coefficients import Bindings
+from ._dependencies import dependencies
 from .moments import MomentValues, _check_projectors, _coordinates, _flux, _space
 from .pulses import _max_step
 from .results import SimulationResult
@@ -73,7 +74,9 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
 
     source = system.model
     space = _space(source)
-    bindings = Bindings(source, values, registry, system.time, dynamic=True)
+    readouts = [*obs.values(), *(_flux(source, name) for name in ports)]
+    required = system.required_parameters | dependencies(system.time, *readouts)
+    bindings = Bindings(source, values, registry, system.time, dynamic=True, required=required)
     bindings.validate(times)
     vector = np.append(_initial(system, initial, bindings), 1.0 + 0j)
     if settings.pop("strict_bounds", False):
@@ -152,6 +155,8 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
         return series(expansion(_flux(source, op) if is_output else op))
 
     diagnostics = {"sites": space.ids, "dimension": space.dimension,
+                   "required_parameters": required,
+                   "unchecked_parameters": frozenset(bindings.unchecked),
                    "variables": len(system.operators), "nonzero_entries": matrix.nnz,
                    "options": {"method": method, **settings}}
     return SimulationResult(

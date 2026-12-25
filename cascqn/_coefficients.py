@@ -8,8 +8,7 @@ import sympy as sp
 from sympy.core.function import AppliedUndef
 
 from ._scattering import ATOL, bind_scattering
-from .cascade import CascadeModel
-from .network import SymbolicModel
+from ._dependencies import dependencies
 from .parameters import _check_efficiency, _scalar
 
 
@@ -49,7 +48,7 @@ class Bindings:
     isolated from SymPy substitutions so conjugation and products still work.
     """
 
-    def __init__(self, model, values, registry, time, *, dynamic):
+    def __init__(self, model, values, registry, time, *, dynamic, required=None):
         if values is None:
             values = {}
         if not isinstance(values, Mapping):
@@ -70,6 +69,8 @@ class Bindings:
                 if not dynamic:
                     raise ValueError("Time-dependent values require dynamic=True")
                 kind = registry[key].kind if registry is not None else None
+                if kind in ("frequency", "detuning") and not registry[key].time_dependent:
+                    raise ValueError(f"Constant frequency {key} cannot be callable")
                 self.callbacks[key] = _callback(key, value, kind)
             else:
                 fixed[key] = _scalar(value)
@@ -81,22 +82,39 @@ class Bindings:
         self.fixed = fixed
         self.values = MappingProxyType({**fixed, **{k: values[k] for k in self.callbacks}})
         self._checks = []
-        if isinstance(model, CascadeModel):
-            efficiencies = [link.efficiency for link in model.links if link.efficiency is not None]
-        elif isinstance(model, SymbolicModel):
-            efficiencies = model.efficiencies
-        else:
-            efficiencies = ()
-        for eta in efficiencies:
+        self.required = required
+        self.unchecked = set()
+
+        for eta in getattr(model, "efficiencies", ()):
+            if not self._relevant(eta):
+                continue
             bound = eta.subs(fixed)
-            if not bound.free_symbols:
+            if not bound.free_symbols and not bound.atoms(AppliedUndef):
                 _check_efficiency(bound)
             else:
-                self._checks.append(self._compile(bound))
+                self._checks.append((eta, self._compile(bound)))
 
-        self._scattering = bind_scattering(model, self.coefficient)
+        self._scattering = bind_scattering(model, self.coefficient, self._relevant)
+
+    def _relevant(self, expr):
+        if self.required is None:
+            return True
+        missing = dependencies(self.time, expr) - self.values.keys() - self.required
+        self.unchecked.update(missing)
+        return not missing
+
+    def _check_efficiencies(self, t):
+        for name, test in self._checks:
+            value = test(t)
+            if isinstance(value, complex) or not 0 <= value <= 1:
+                raise ValueError(f"Invalid efficiency {name} at t={t}, expected [0, 1]")
 
     def validate(self, times):
+        if self._checks or self.callbacks:
+            for t in times:
+                self._check_efficiencies(t)
+                for callback in self.callbacks.values():
+                    callback(t)
         for name, residual in self._scattering:
             for t in times:
                 defect = abs(residual(t))
@@ -110,10 +128,7 @@ class Bindings:
             raw = self._compile(expr.subs(self.fixed))
             if callable(raw) and self._checks:
                 def checked(t):
-                    for test in self._checks:
-                        eta = test(t)
-                        if isinstance(eta, complex) or not 0 <= eta <= 1:
-                            raise ValueError(f"Invalid efficiency at t={t}")
+                    self._check_efficiencies(t)
                     return raw(t)
                 self._cache[expr] = checked
             else:
@@ -123,6 +138,12 @@ class Bindings:
     def _compile(self, expr):
         # Replace applied functions before finding free symbols. Their only
         # free symbol may be t even when their values have never been supplied.
+        if expr.has(sp.Derivative):
+            if any(d.has(*self.callbacks) for d in expr.atoms(sp.Derivative)):
+                raise ValueError("Derivative of a callback requires an analytical expression")
+            expr = expr.doit()
+            if expr.has(sp.Derivative):
+                raise ValueError("Unresolved derivative in a numerical coefficient")
         used = [key for key in self.callbacks if expr.has(key)]
         variables = [sp.Dummy() for _ in used]
         scalar = expr.xreplace(dict(zip(used, variables)))

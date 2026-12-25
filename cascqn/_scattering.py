@@ -46,11 +46,13 @@ def _targets(model):
             yield name, component.slh.S
 
 
-def bind_scattering(model, coefficient):
+def bind_scattering(model, coefficient, relevant):
     """Check constant residuals immediately and retain varying ones for replay."""
     varying = []
     for name, matrix in _targets(model):
         for entry in residuals(matrix):
+            if not relevant(entry):
+                continue
             value = coefficient(entry)
             if callable(value):
                 varying.append((name, value))

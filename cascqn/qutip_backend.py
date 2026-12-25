@@ -236,7 +236,8 @@ def to_qutip(model: Node | NodeModel | CascadeModel | SymbolicModel | q.SLH | Ma
         raise ValueError("State evolution requires at least one quantum site")
 
     source = model.model if isinstance(model, MasterEquation) else model
-    bindings = Bindings(source, values, registry, time, dynamic=dynamic)
+    required = model.required_parameters if isinstance(model, MasterEquation) and model.history else None
+    bindings = Bindings(source, values, registry, time, dynamic=dynamic, required=required)
     if isinstance(model, MasterEquation):
         generator = _superoperator(model.generator, space, bindings)
         outputs = {name: _operator(op, space, bindings) for name, op in model.outputs.items()}

@@ -139,6 +139,9 @@ class ParameterRegistry:
             value = _scalar(value)
             if value in self._by_symbol and self[key].unit != self[value].unit:
                 raise ValueError(f"Incompatible units for {key} and {value}")
+            if not self[key].time_dependent and self[key].kind in ("frequency", "detuning"):
+                if value.has(self.t):
+                    raise ValueError(f"Constant frequency {key} cannot depend on time")
             if value != key:
                 raw[key] = value
 
@@ -155,6 +158,12 @@ class ParameterRegistry:
             dependencies = {symbol: resolve(symbol) for symbol in raw if value.has(symbol)}
             value = _scalar(value.xreplace(dependencies))
             self[key].validate(value)
+            # Infer units for scaled aliases, without treating general envelopes
+            # as dimensionless mathematical expressions.
+            if not self[key].time_dependent:
+                _, alias = raw[key].as_coeff_Mul()
+                if alias in self._by_symbol and self[key].unit != self[alias].unit:
+                    raise ValueError(f"Incompatible units for {key} and {alias}")
             visiting.remove(key)
             resolved[key] = value
             return value

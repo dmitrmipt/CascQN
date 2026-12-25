@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from . import qnet as q
+from ._dependencies import dependencies
 from .cascade import CascadeModel
 from .network import SymbolicModel
 from .node import Node, NodeModel, _port_names
@@ -40,6 +41,11 @@ class MasterEquation:
     @property
     def time(self):
         return self.model.time
+
+    @property
+    def required_parameters(self):
+        """Current generator and detector fields, excluding retired terms."""
+        return dependencies(self.time, self.generator, *self.outputs.values())
 
     def rhs(self, rho):
         """Apply the current symbolic generator to an operator."""

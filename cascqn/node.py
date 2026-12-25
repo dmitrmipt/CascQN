@@ -7,6 +7,7 @@ from functools import cached_property
 import sympy as sp
 
 from . import qnet as q
+from ._dependencies import slh_dependencies
 from ._scattering import verified
 from .parameters import _scalar
 from .spaces import LocalBasis
@@ -111,6 +112,11 @@ class NodeModel:
     level_frequencies: tuple[sp.Expr, ...]
     field_frequencies: tuple[sp.Expr, ...]
     discarded: tuple[DriveTerm, ...] = ()
+
+    @property
+    def required_parameters(self):
+        """Scalar symbols and applied time functions needed for this model."""
+        return slh_dependencies(self)
 
     @cached_property
     def H_drive(self):
