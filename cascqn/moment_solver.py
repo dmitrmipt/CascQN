@@ -72,6 +72,7 @@ def _integrate(system, initial, times, values, registry, obs, ports, settings):
     source = system.model
     space = _space(source)
     bindings = Bindings(source, values, registry, system.time, dynamic=True)
+    bindings.validate(times)
     vector = np.append(_initial(system, initial, bindings), 1.0 + 0j)
     matrix, changing = _system_matrix(system, bindings)
     index = {op: i for i, op in enumerate(system.operators)}

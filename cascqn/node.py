@@ -7,6 +7,7 @@ from functools import cached_property
 import sympy as sp
 
 from . import qnet as q
+from ._scattering import verified
 from .parameters import _scalar
 from .spaces import LocalBasis
 
@@ -78,21 +79,7 @@ def _scattering(hs, ports, matrix):
         return value
 
     matrix = matrix.element_wise(element)
-    verified = True
-    for product in (matrix.H * matrix, matrix * matrix.H):
-        for i in range(size):
-            for j in range(size):
-                residual = _clean(product[i, j] - (q.IdentityOperator if i == j else q.ZeroOperator))
-                if residual == q.ZeroOperator:
-                    continue
-                entries = q.convert_to_sympy_matrix(residual, full_space=hs)
-                for entry in entries:
-                    zero = sp.simplify(entry).is_zero
-                    if zero is False:
-                        raise ValueError("Scattering matrix is not unitary")
-                    if zero is None:
-                        verified = False
-    return matrix, verified
+    return matrix, verified(matrix)
 
 
 @dataclass(frozen=True)

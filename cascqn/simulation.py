@@ -50,6 +50,7 @@ def simulate(model, initial, times, *, values=None, registry=None, observables=N
             return op
         return numeric.operator(op)
 
+    numeric._bindings.validate(times)
     initial_state = numeric.state(initial)
     rho = initial_state.proj() if initial_state.isket else initial_state
     e_ops = {key: observable(op) for key, op in obs.items()}

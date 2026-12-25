@@ -7,6 +7,7 @@ import numpy as np
 import sympy as sp
 from sympy.core.function import AppliedUndef
 
+from ._scattering import ATOL, bind_scattering
 from .cascade import CascadeModel
 from .network import SymbolicModel
 from .parameters import _check_efficiency, _scalar
@@ -92,6 +93,16 @@ class Bindings:
                 _check_efficiency(bound)
             else:
                 self._checks.append(self._compile(bound))
+
+        self._scattering = bind_scattering(model, self.coefficient)
+
+    def validate(self, times):
+        for name, residual in self._scattering:
+            for t in times:
+                defect = abs(residual(t))
+                if defect > ATOL:
+                    raise ValueError(f"Scattering at {name} is not unitary at t={t} "
+                                     f"(defect {defect:g})")
 
     def coefficient(self, expression):
         expr = sp.sympify(expression)
